@@ -1,7 +1,8 @@
 'use strict';
 
 /* GrabIt front end: plain JavaScript, talks to the Java back end through /api/...
-   Pages (hash routes): #menu  #cart  #checkout  #done  #track  #kitchen  #analytics */
+   Pages (hash routes): #menu  #cart  #checkout  #done  #track  #board  and, after staff sign-in,
+   #kitchen  #analytics  #admin  (staff.js holds the staff sign-in, admin and counter-display code) */
 
 // ---------------------------------------------------------------- helpers
 
@@ -16,7 +17,8 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const ic = (name) => '<svg class="ic" aria-hidden="true"><use href="#i-' + name + '"/></svg>';
 
 const DAYS = ['MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY', 'SUNDAY'];
-const VIEWS = ['menu', 'cart', 'checkout', 'done', 'track', 'kitchen', 'analytics'];
+const VIEWS = ['menu', 'cart', 'checkout', 'done', 'track', 'board', 'bills', 'kitchen', 'analytics', 'admin'];
+const STAFF_VIEWS = ['bills', 'kitchen', 'analytics', 'admin'];
 const MAX_PER_ITEM = 10;
 
 // Food photography for the existing menu-card art area. The emoji remains as a
@@ -43,10 +45,10 @@ const DISH_IMAGES = {
   D03: 'https://images.unsplash.com/photo-1606313564200-e75d5e30476c?w=900&auto=format&fit=crop&q=85', // Chocolate brownie
 };
 const CATS = {
-  Meals: { emoji: '🍛', color: '#e5484d', text: '#ffffff' },
-  Snacks: { emoji: '🥟', color: '#f59e0b', text: '#0f1b3d' },
-  Beverages: { emoji: '☕', color: '#0ea5a4', text: '#ffffff' },
-  Desserts: { emoji: '🍮', color: '#8b5cf6', text: '#ffffff' },
+  Meals: { emoji: '🍛', color: '#ff6f61', text: '#ffffff' },
+  Snacks: { emoji: '🥟', color: '#ffb224', text: '#2b2463' },
+  Beverages: { emoji: '☕', color: '#22b8a7', text: '#ffffff' },
+  Desserts: { emoji: '🍮', color: '#e45fb5', text: '#ffffff' },
 };
 const catColor = (c) => (CATS[c] ? CATS[c].color : '#64748b');
 const catText = (c) => (CATS[c] ? CATS[c].text : '#ffffff');
@@ -87,10 +89,16 @@ function keepFocus(render) {
   }
 }
 
+/** The staff session token lives in sessionStorage: it disappears when the browser tab is closed. */
+const staff = { token: sessionStorage.getItem('grabit.staff') || '' };
+
 async function api(path, options = {}) {
-  const res = await fetch('/api/' + path, { headers: { 'Content-Type': 'application/json' }, ...options });
+  const headers = { 'Content-Type': 'application/json' };
+  if (staff.token) headers['X-Staff-Token'] = staff.token;
+  const res = await fetch('/api/' + path, { ...options, headers: { ...headers, ...(options.headers || {}) } });
   let data = {};
   try { data = await res.json(); } catch (e) { /* empty body */ }
+  if (res.status === 401 && staff.token && path !== 'staff/login') staffSignedOut();
   if (!res.ok) throw new Error(data.error || 'Request failed (' + res.status + ')');
   return data;
 }
@@ -129,6 +137,10 @@ const state = {
   speed: 60,            // real seconds per kitchen minute (the server tells us)
   seenReady: null,
   paying: false,
+  vegOnly: false,
+  sort: 'default',
+  college: 'Campus Canteen',
+  history: { name: localStorage.getItem('grabit.name') || '', page: 1 },
 };
 let menuRequest = 0;
 
@@ -145,6 +157,11 @@ window.addEventListener('hashchange', () => {
 });
 
 function showView(name) {
+  if (STAFF_VIEWS.includes(name) && !staff.token) {
+    openStaffLogin(name);                       // staff.js: asks for the PIN, then comes back here
+    name = 'menu';
+    history.replaceState(null, '', '#menu');
+  }
   if (name === 'checkout' && !cartLines().length) { name = 'cart'; history.replaceState(null, '', '#cart'); }
   if (name === 'done' && !state.lastOrder) { name = 'menu'; history.replaceState(null, '', '#menu'); }
   state.view = name;
@@ -155,6 +172,7 @@ function showView(name) {
   if (name === 'cart') renderCart();
   if (name === 'checkout') enterCheckout();
   if (name === 'done') renderDone();
+  if (name === 'track') renderHistory();
   renderCartChrome();
   tick();
 }
@@ -225,13 +243,28 @@ function dishHTML(it) {
   return '<article class="dish cat-' + it.category + (out && state.orderable ? ' is-out' : '') + '">' 
     + '<div class="dish-art" aria-hidden="true">' + art
     + '<i class="vegmark ' + vegClass + '" title="' + esc(it.tag || '') + '"></i>'
+    + (it.trending ? '<span class="badge hot">' + ic('flame') + ' Trending</span>' : '')
     + (low ? '<span class="badge low">Only ' + it.stock + ' left</span>' : '') + '</div>'
     + '<div class="dish-body">'
     + '<div class="dish-name">' + esc(it.name) + '</div>'
     + '<p class="dish-desc">' + esc(it.description) + '</p>'
-    + '<div class="dish-time">' + ic('clock') + ' ~' + it.prepMinutes + ' min ' + extraTag + '</div>'
+    + '<div class="dish-time">' + ic('clock') + ' ~' + it.prepMinutes + ' min ' + extraTag
+    + (it.votes ? '<span class="rating" title="' + it.rating + ' stars from ' + it.votes + ' ratings">★ ' + Number(it.rating).toFixed(1) + '<small>(' + it.votes + ')</small></span>' : '') + '</div>'
     + '<div class="dish-foot"><span class="dish-price">' + money(it.price) + '</span><div class="dish-act">' + action + '</div></div>'
     + '</div></article>';
+}
+
+/** Veg filter and sorting happen in the browser on the list the server sent. */
+function visibleItems() {
+  let list = state.vegOnly ? state.items.filter((i) => i.veg) : state.items.slice();
+  const by = {
+    'price-asc': (a, b) => a.price - b.price,
+    'price-desc': (a, b) => b.price - a.price,
+    rating: (a, b) => (b.rating - a.rating) || (b.votes - a.votes),
+    quick: (a, b) => a.prepMinutes - b.prepMinutes,
+  }[state.sort];
+  if (by) list = list.sort(by);
+  return list;
 }
 
 function renderMenu() {
@@ -239,6 +272,8 @@ function renderMenu() {
     '<button class="day" data-day="' + d + '" aria-pressed="' + (state.day === d) + '">' + dayShort(d)
     + '<span class="now">' + (d === state.today ? 'Today' : '&nbsp;') + '</span></button>').join(''));
 
+  const veg = $('#vegToggle');
+  veg.setAttribute('aria-pressed', state.vegOnly);
   setHTML($('#chips'), ['All'].concat(state.categories).map((c) =>
     '<button class="chip" data-cat="' + esc(c) + '" aria-pressed="' + (state.category === c) + '">'
     + (CATS[c] ? CATS[c].emoji + ' ' : '') + esc(c) + '</button>').join(''));
@@ -247,14 +282,20 @@ function renderMenu() {
     '<div class="note"><span>You are looking at <b>' + dayName(state.day) + '’s</b> menu. You can only order from today’s menu.</span>'
     + '<button class="btn btn-small" data-act="today">Show today</button></div>');
 
+  const hot = state.items.filter((i) => i.trending);
+  setHTML($('#heroTrend'), hot.length && state.orderable
+    ? '<span class="trend-label">' + ic('flame') + ' Trending this week</span>' + hot.map((i) => '<span class="trend-chip">' + i.emoji + ' ' + esc(i.name) + '</span>').join('')
+    : '');
+  const shown = visibleItems();
+  setHTML($('#menuMeta'), '<span>' + shown.length + (shown.length === 1 ? ' dish' : ' dishes') + (state.vegOnly ? ' · vegetarian only' : '') + '</span>');
   let html = '';
-  if (!state.items.length) {
+  if (!shown.length) {
     html = '<div class="panel empty"><span class="big-emoji">🔍</span><strong>Nothing found</strong>'
       + (state.q ? 'No dish matches “' + esc(state.q) + '” on ' + dayName(state.day) + '.' : 'Nothing is listed for this selection.')
       + ' Try another word, section or day.</div>';
   } else {
     state.categories.forEach((cat) => {
-      const list = state.items.filter((i) => i.category === cat);
+      const list = shown.filter((i) => i.category === cat);
       if (!list.length) return;
       html += '<section class="cat-section cat-' + cat + '"><div class="cat-head"><h3>' + (CATS[cat] ? CATS[cat].emoji + ' ' : '') + esc(cat)
         + '</h3><span class="count">' + list.length + '</span></div><div class="dish-grid">' + list.map(dishHTML).join('') + '</div></section>';
@@ -701,14 +742,15 @@ function renderDone() {
     + '<div class="done-actions">'
     + '<button class="btn btn-primary" data-act="track-now" data-token="' + esc(o.token) + '">Track this order</button>'
     + '<button class="btn" data-view="menu">Order more</button>'
-    + '<button class="btn btn-ghost full" data-act="print">' + ic('print') + ' Print receipt</button></div>'
+    + '<a class="btn btn-ghost full" href="/api/orders/' + encodeURIComponent(o.token) + '/receipt" download>' + ic('receipt') + ' Download receipt (.txt)</a>'
+    + '<button class="btn btn-ghost full" data-act="print">' + ic('print') + ' Print</button></div>'
     + (o.status === 'PLACED' ? '<p class="muted" style="text-align:center;margin-top:14px;font-size:.9rem">Changed your mind? You can cancel from Track order until a cook starts it.</p>' : ''));
 }
 
 // ---------------------------------------------------------------- counter display (hero)
 
 async function loadBoard() {
-  const b = await api('kitchen');
+  const b = await api('board');
   state.speed = b.secondsPerMinute;
   const ready = b.ready.map((o) => o.token);
   const fresh = state.seenReady ? ready.filter((t) => !state.seenReady.has(t)) : [];
@@ -718,8 +760,36 @@ async function loadBoard() {
   setHTML($('#counterBoard'),
     '<div class="counter-title"><i></i> Ready at the counter</div>'
     + '<div class="led-row">' + (leds || '<span class="led-empty">Nothing waiting. Your order could be next.</span>') + '</div>'
-    + '<div class="counter-foot"><span>In line <b>' + b.queue.length + '</b></span><span>Cooking <b>' + b.preparing.length
+    + '<div class="counter-foot"><span>In line <b>' + b.inLine + '</b></span><span>Cooking <b>' + b.preparing.length
     + '</b></span><span>New order ready in about <b>' + b.newOrderEtaMinutes + ' min</b></span></div>');
+  return b;
+}
+
+/** Latest announcements (written by the Java "Announcer" consumer thread) scroll along the top. */
+async function loadTicker() {
+  const data = await api('announcements?n=8');
+  const items = data.items.length ? data.items : [{ type: 'info', message: 'Welcome! Order ahead and skip the queue.' }];
+  const html = items.map((a) => '<span class="tk ' + esc(a.type) + '">' + esc(a.message) + '</span>').join('');
+  setHTML($('#tickerTrack'), html + html);       // twice, so the scrolling loop has no gap
+}
+
+// ---------------------------------------------------------------- quick order (typed text -> cart)
+
+async function quickOrder(text) {
+  if (!state.orderable) { toast('You can only order from today’s menu.', true); return; }
+  try {
+    const r = await api('quick-order', { method: 'POST', body: JSON.stringify({ text }) });
+    r.lines.forEach((l) => {
+      const item = state.catalog[l.id];
+      if (!item || item.stock <= 0) { r.problems.push(l.name + ' is not available right now'); return; }
+      setQty(l.id, Math.min(MAX_PER_ITEM, item.stock, (state.cart[l.id] || 0) + l.qty));
+    });
+    const added = r.lines.length;
+    if (added) { $('#quickInput').value = ''; toast('Added ' + r.lines.map((l) => l.qty + ' × ' + l.name).join(', ') + ' to your cart.'); }
+    if (r.problems.length) toast((added ? 'Added what I understood. ' : '') + r.problems.join('. ') + '.', true);
+  } catch (e) {
+    toast(e.message, true);
+  }
 }
 
 // ---------------------------------------------------------------- track
@@ -729,6 +799,51 @@ function renderRecent() {
     ? '<label>Your recent orders</label><div class="recent-list">' + state.tokens.map((t) =>
         '<button class="token-chip" data-act="open-token" data-token="' + esc(t) + '">' + esc(t) + '</button>').join('') + '</div>'
     : '<p class="muted">Orders you place on this device will show up here.</p>');
+}
+
+/** Stars the student can tap after collecting, or the rating they already gave. */
+function feedbackHTML(o) {
+  if (o.feedback) {
+    return '<p class="muted">Thanks for rating: <span class="stars-line">' + '★'.repeat(o.feedback.rating) + '<span class="off">' + '★'.repeat(5 - o.feedback.rating) + '</span></span>'
+      + (o.feedback.comment ? ' “' + esc(o.feedback.comment) + '”' : '') + '</p>';
+  }
+  return '<p class="muted" style="margin-bottom:8px">How was it? Tap the stars to rate this order.</p>'
+    + '<div class="rate" data-token="' + esc(o.token) + '">' + [1, 2, 3, 4, 5].map((n) =>
+        '<button class="star" data-act="rate" data-token="' + esc(o.token) + '" data-stars="' + n + '" aria-label="' + n + ' star' + (n > 1 ? 's' : '') + '">★</button>').join('') + '</div>'
+    + '<input class="rate-note" id="rateNote" type="text" maxlength="140" placeholder="Add a comment (optional)">';
+}
+
+async function rateOrder(token, stars) {
+  try {
+    const note = $('#rateNote') ? $('#rateNote').value.trim() : '';
+    await api('orders/' + encodeURIComponent(token) + '/feedback', { method: 'POST', body: JSON.stringify({ rating: stars, comment: note }) });
+    toast('Thanks for your feedback!');
+  } catch (e) {
+    toast(e.message, true);
+  }
+  loadTrack();
+}
+
+// ---------------------------------------------------------------- order history (paged on the server with skip/limit)
+
+async function renderHistory() {
+  const box = $('#history');
+  const name = (state.history.name || '').trim();
+  $('#historyName').value = state.history.name;
+  if (!name) { setHTML(box, '<p class="muted">Type your name to see your past orders.</p>'); return; }
+  try {
+    const d = await api('history?name=' + encodeURIComponent(name) + '&page=' + state.history.page + '&size=4');
+    if (!d.total) { setHTML(box, '<p class="muted">No orders found for “' + esc(name) + '”.</p>'); return; }
+    setHTML(box, '<ul class="hist">' + d.items.map((o) =>
+      '<li><button data-act="open-token" data-token="' + esc(o.token) + '"><b>' + esc(o.token) + '</b>'
+      + '<span>' + o.items.map((i) => i.qty + '× ' + esc(i.name)).join(', ') + '</span>'
+      + '<small>' + new Date(o.placedAt).toLocaleDateString([], { day: 'numeric', month: 'short' }) + ' · ' + money(o.total) + ' · ' + esc(o.statusLabel) + '</small></button></li>').join('')
+      + '</ul><div class="pager"><button class="btn btn-small" data-act="hist-prev"' + (d.page <= 1 ? ' disabled' : '') + '>' + ic('back') + ' Newer</button>'
+      + '<span>' + d.page + ' / ' + d.totalPages + '</span>'
+      + '<button class="btn btn-small" data-act="hist-next"' + (!d.hasNext ? ' disabled' : '') + '>Older ' + ic('arrow') + '</button></div>');
+  } catch (e) {
+    setHTML(box, '<p class="muted">' + esc(e.message) + '</p>');
+  }
 }
 
 function orderHTML(o) {
@@ -759,7 +874,7 @@ function orderHTML(o) {
     box = '<div class="status-box ready"><span class="big">' + esc(o.token) + '</span><div><h3>Your order is ready</h3><p>Show this token at the counter'
       + (paid ? '.' : ' and pay ' + money(o.total) + '.') + '</p></div></div>';
   } else if (o.status === 'COLLECTED') {
-    box = '<div class="status-box"><div><h3>Collected at ' + fmtTime(o.collectedAt) + '</h3><p class="muted">Enjoy your meal.</p></div></div>';
+    box = '<div class="status-box"><div style="flex:1"><h3>Collected at ' + fmtTime(o.collectedAt) + '</h3>' + feedbackHTML(o) + '</div></div>';
   } else {
     box = '<div class="status-box cancelled"><div><h3>This order was cancelled</h3><p>The dishes went back on the menu.'
       + (paid ? ' Your ' + money(o.total) + ' would be refunded to ' + esc(PAY_LABEL[o.paymentMethod]) + ' (demo checkout).' : '') + '</p></div></div>';
@@ -775,7 +890,9 @@ function orderHTML(o) {
     + '<div class="lines-total"><span>Total</span><span>' + money(o.total) + '</span></div>'
     + '<div class="pay-chip ' + (paid ? 'paid' : 'due') + '" style="margin-top:14px">' + ic(paid ? 'shield' : 'cash')
     + '<span>' + esc(payLine(o)) + '</span></div></div>'
-    + (o.status === 'PLACED' ? '<div><button class="btn btn-danger" data-act="cancel" data-token="' + esc(o.token) + '">Cancel this order</button></div>' : '')
+    + '<div class="order-actions">'
+    + (o.status === 'PLACED' ? '<button class="btn btn-danger" data-act="cancel" data-token="' + esc(o.token) + '">Cancel this order</button>' : '')
+    + '<a class="btn btn-small" href="/api/orders/' + encodeURIComponent(o.token) + '/receipt" download>' + ic('receipt') + ' Receipt</a></div>'
     + '</div></article>';
 }
 
@@ -823,6 +940,7 @@ function kitchenTicket(o, cls, label, note) {
   return '<div class="kt ' + cls + '"><div class="kt-top"><span class="kt-token">' + esc(o.token) + '</span><span class="kt-who">' + esc(o.student) + '</span></div>'
     + '<ul>' + o.items.map((i) => '<li>' + i.qty + ' × ' + esc(i.name) + '</li>').join('') + '</ul>'
     + '<span class="kt-pay ' + (paid ? 'paid' : 'due') + '">' + (paid ? 'Paid · ' + esc(PAY_LABEL[o.paymentMethod]) : 'Collect ' + money(o.total)) + '</span>'
+    + '<button class="btn btn-small kt-bill" data-act="bill" data-token="' + esc(o.token) + '">' + ic('print') + ' Print bill</button>'
     + '<div class="kt-foot"><span class="muted">' + note + '</span>'
     + '<button class="btn btn-small' + (cls === 'col-ready' ? ' btn-primary' : '') + '" data-act="advance" data-token="' + esc(o.token) + '">' + label + '</button></div></div>';
 }
@@ -844,7 +962,7 @@ async function loadKitchen() {
     '<div class="k-head"><h2 class="page-title">Kitchen</h2>'
     + '<div class="switch"><span id="autoLabel">Cooks start orders automatically</span>'
     + '<button role="switch" aria-checked="' + b.autoMode + '" aria-labelledby="autoLabel" data-act="toggle-auto"></button></div></div>'
-    + '<div class="cooks">' + cooks + '</div>'
+    + '<div class="cooks">' + cooks + '<span class="cook"><b>Announcer</b><i class="' + b.announcer.state + '">' + b.announcer.state + '</i><span>' + b.announcer.delivered + ' announced</span></span></div>'
     + '<p class="k-help">Each cook is a Java thread. TIMED_WAITING means the cook is busy (sleeping while the food cooks), '
     + 'WAITING means idle until a new order wakes them up.'
     + (b.holdSeconds > 0 ? ' New orders wait ' + b.holdSeconds + ' seconds before a cook starts them, so students can still cancel.' : '')
@@ -893,11 +1011,11 @@ function trendSVG(trend) {
   const bw = (W - L - R) / trend.length;
   const plotH = H - T - B;
   let svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Revenue for the last seven days">'
-    + '<defs><linearGradient id="barToday" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffc21a"/><stop offset="1" stop-color="#ff8a3d"/></linearGradient></defs>';
+    + '<defs><linearGradient id="barToday" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffe45c"/><stop offset="1" stop-color="#ffd23f"/></linearGradient></defs>';
   for (let g = 0; g <= 4; g++) {
     const y = T + plotH - (plotH * g) / 4;
     svg += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + y + '" y2="' + y + '" stroke="' + (g === 0 ? '#c3cbe0' : '#edf0f7') + '" stroke-width="' + (g === 0 ? 2 : 1) + '"/>'
-      + '<text x="' + (L - 8) + '" y="' + (y + 4) + '" text-anchor="end" font-size="11" fill="#667085">' + compactMoney((top * g) / 4) + '</text>';
+      + '<text x="' + (L - 8) + '" y="' + (y + 4) + '" text-anchor="end" font-size="11" fill="#69658a">' + compactMoney((top * g) / 4) + '</text>';
   }
   trend.forEach((t, i) => {
     const h = (t.revenue / top) * plotH;
@@ -905,9 +1023,9 @@ function trendSVG(trend) {
     const w = bw * 0.66;
     const y = T + plotH - h;
     svg += '<g><title>' + t.label + ': ' + money(t.revenue) + ' from ' + t.orders + ' orders</title>'
-      + '<rect x="' + x + '" y="' + y + '" width="' + w + '" height="' + Math.max(h, 1) + '" rx="7" fill="' + (t.today ? 'url(#barToday)' : '#34478a') + '"/>'
-      + '<text x="' + (x + w / 2) + '" y="' + (y - 7) + '" text-anchor="middle" font-size="12" font-weight="700" fill="#0f1b3d">' + compactMoney(t.revenue) + '</text>'
-      + '<text x="' + (x + w / 2) + '" y="' + (H - 12) + '" text-anchor="middle" font-size="12" font-weight="' + (t.today ? 800 : 500) + '" fill="#0f1b3d">' + (t.today ? 'Today' : t.label) + '</text></g>';
+      + '<rect x="' + x + '" y="' + y + '" width="' + w + '" height="' + Math.max(h, 1) + '" rx="7" fill="' + (t.today ? 'url(#barToday)' : '#7a66e8') + '"/>'
+      + '<text x="' + (x + w / 2) + '" y="' + (y - 7) + '" text-anchor="middle" font-size="12" font-weight="700" fill="#2b2463">' + compactMoney(t.revenue) + '</text>'
+      + '<text x="' + (x + w / 2) + '" y="' + (H - 12) + '" text-anchor="middle" font-size="12" font-weight="' + (t.today ? 800 : 500) + '" fill="#2b2463">' + (t.today ? 'Today' : t.label) + '</text></g>';
   });
   return svg + '</svg>';
 }
@@ -924,8 +1042,8 @@ function donutHTML(byCategory) {
     svg += '<circle cx="85" cy="85" r="' + R + '" fill="none" stroke="' + catColor(cat) + '" stroke-width="26" stroke-dasharray="' + len + ' ' + (C - len) + '" stroke-dashoffset="' + (-offset) + '"/>';
     offset += len;
   });
-  svg += '</g><text x="85" y="84" text-anchor="middle" font-size="19" font-weight="800" fill="#0f1b3d">' + compactMoney(total) + '</text>'
-    + '<text x="85" y="102" text-anchor="middle" font-size="11" fill="#667085">today</text></svg>';
+  svg += '</g><text x="85" y="84" text-anchor="middle" font-size="19" font-weight="800" fill="#2b2463">' + compactMoney(total) + '</text>'
+    + '<text x="85" y="102" text-anchor="middle" font-size="11" fill="#69658a">today</text></svg>';
   const legend = '<ul class="legend">' + entries.map(([cat, v]) =>
     '<li><i style="background:' + catColor(cat) + '"></i><b>' + esc(cat) + '</b><span>' + money(v) + ' (' + Math.round((v / total) * 100) + '%)</span></li>').join('') + '</ul>';
   return '<div class="donut-wrap">' + svg + legend + '</div>';
@@ -946,7 +1064,7 @@ function heatHTML(a) {
       if (v === 0) { html += '<span class="hc"></span>'; return; }
       const alpha = 0.18 + 0.82 * (v / max);
       const [rr, gg, bb] = hexToRgb(catColor(cat));
-      html += '<span class="hc" title="' + v + ' ' + esc(cat) + ' items" style="background:rgba(' + rr + ',' + gg + ',' + bb + ',' + alpha.toFixed(2) + ');color:' + (alpha > 0.55 ? catText(cat) : '#0f1b3d') + '">' + v + '</span>';
+      html += '<span class="hc" title="' + v + ' ' + esc(cat) + ' items" style="background:rgba(' + rr + ',' + gg + ',' + bb + ',' + alpha.toFixed(2) + ');color:' + (alpha > 0.55 ? catText(cat) : '#2b2463') + '">' + v + '</span>';
     });
   });
   return html + '</div></div>';
@@ -963,6 +1081,8 @@ function analyticsHTML(a) {
     + '<div class="kpi"><div class="n">' + money(a.averageOrder) + '</div><div class="l">Average order</div></div>'
     + '<div class="kpi"><div class="n">' + a.averageWaitMinutes.toFixed(1) + ' min</div><div class="l">Average time to ready</div></div>'
     + '<div class="kpi"><div class="n">' + (a.busiestHour || '-') + '</div><div class="l">Busiest hour</div></div>'
+    + '<div class="kpi" title="' + esc(a.studentNames.join(', ')) + '"><div class="n">' + a.uniqueStudents + '</div><div class="l">Students served</div></div>'
+    + '<div class="kpi"><div class="n">' + (a.ratingCount ? a.ratingAverage.toFixed(1) + ' ★' : '-') + '</div><div class="l">Average rating</div></div>'
     + '</div>'
     + '<div class="a-grid">'
     + '<section class="a-panel"><h3>Last 7 days</h3><p class="sub">Sales per day</p>' + trendSVG(a.trend) + '</section>'
@@ -973,6 +1093,11 @@ function analyticsHTML(a) {
     + '</section>'
     + '<section class="a-panel"><h3>Sales by section</h3><p class="sub">Share of today’s sales</p>' + donutHTML(a.revenueByCategory) + '</section>'
     + '<section class="a-panel"><h3>When people order</h3><p class="sub">Items sold per hour, by section</p>' + heatHTML(a) + '</section>'
+    + '<section class="a-panel"><h3>Student ratings</h3><p class="sub">' + (a.ratingCount ? a.ratingAverage.toFixed(1) + ' ★ average from ' + a.ratingCount + ' ratings' : 'No ratings yet') + '</p>'
+    + (a.topRated.length ? a.topRated.map((t) => '<div class="top-row"><span class="nm" title="' + esc(t.name) + '">' + esc(t.name) + '</span><span class="tr gold"><i style="width:' + (t.average / 5) * 100 + '%"></i></span><span class="q">' + t.average.toFixed(1) + '</span></div>').join('') : '<p class="muted">Dishes appear here after two or more ratings.</p>') + '</section>'
+    + '<section class="a-panel"><h3>Regulars this week</h3><p class="sub">Students with the most orders</p>'
+    + (a.regulars.length ? a.regulars.map((r, i) => '<div class="top-row"><span class="nm">' + (i + 1) + '. ' + esc(r.name) + '</span><span class="tr"><i style="width:' + (r.orders / a.regulars[0].orders) * 100 + '%"></i></span><span class="q">' + r.orders + '</span></div>').join('') : '<p class="muted">No orders yet.</p>')
+    + '<p class="sub" style="margin-top:14px">Payment mix today: ' + Object.entries(a.paymentMix).map(([k, v]) => esc(PAY_LABEL[k] || k) + ' ' + v).join(' · ') + '</p></section>'
     + '</div>';
 }
 
@@ -987,10 +1112,14 @@ async function tick() {
   if (ticking) return;
   ticking = true;
   try {
+    loadTicker().catch(() => {});
     if (state.view === 'menu') await Promise.all([loadMenu(), loadCatalog(), loadBoard()]);
+    else if (state.view === 'board') await loadTv();
+    else if (state.view === 'admin') await loadAdmin(false);
     else if (state.view === 'cart' || state.view === 'checkout') { if (!state.paying) await loadCatalog(); }
-    else if (state.view === 'track') await loadTrack();
+    else if (state.view === 'track') { await loadTrack(); renderHistory(); }
     else if (state.view === 'kitchen') await loadKitchen();
+    else if (state.view === 'bills') await loadBills();
     else if (state.view === 'analytics') await loadAnalytics();
   } catch (e) {
     /* server restarting or offline: try again on the next tick */
@@ -1048,6 +1177,10 @@ document.addEventListener('click', (e) => {
     case 'advance': advance(t.dataset.token); break;
     case 'toggle-auto': toggleAuto(t); break;
     case 'print': window.print(); break;
+    case 'rate': rateOrder(t.dataset.token, Number(t.dataset.stars)); break;
+    case 'hist-prev': state.history.page = Math.max(1, state.history.page - 1); renderHistory(); break;
+    case 'hist-next': state.history.page += 1; renderHistory(); break;
+    case 'veg': state.vegOnly = !state.vegOnly; renderMenu(); break;
     default: break;
   }
 });
@@ -1056,6 +1189,21 @@ $('#search').addEventListener('input', debounce((e) => {
   state.q = e.target.value.trim();
   loadMenu().catch(() => {});
 }, 250));
+
+$('#quickForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const text = $('#quickInput').value.trim();
+  if (text) quickOrder(text);
+});
+
+$('#sortSelect').addEventListener('change', (e) => { state.sort = e.target.value; renderMenu(); });
+
+$('#historyForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  state.history = { name: $('#historyName').value.trim(), page: 1 };
+  if (state.history.name) localStorage.setItem('grabit.name', state.history.name);
+  renderHistory();
+});
 
 $('#trackForm').addEventListener('submit', (e) => {
   e.preventDefault();
@@ -1093,7 +1241,14 @@ $('#payForm').addEventListener('input', (e) => {
   state.view = VIEWS.includes(start) && start !== 'done' ? start : 'menu';
   renderCartChrome();
   try {
-    await Promise.all([loadMenu(), loadCatalog(), loadBoard(), loadOffers()]);
+    const info = await api('info');
+    state.college = info.college;
+    $('#brandCollege').textContent = info.college;
+    document.title = 'GrabIt · ' + info.college;
+  } catch (e) { /* the menu call below shows the connection error */ }
+  if (staff.token) showStaffTabs(true);
+  try {
+    await Promise.all([loadMenu(), loadCatalog(), loadBoard(), loadOffers(), loadTicker()]);
     if (loadJSON('grabit.promo', '') && cartLines().length) revalidatePromo();
   } catch (e) {
     toast('Cannot reach the GrabIt server. Is it running?', true);

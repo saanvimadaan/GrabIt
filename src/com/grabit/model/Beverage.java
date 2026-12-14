@@ -15,6 +15,8 @@ public class Beverage extends MenuItem {
 
     @Override public String getCategory() { return "Beverages"; }
 
+    @Override public int getVariant() { return hot ? 1 : 0; }
+
     @Override public int getPrepMinutes() { return hot ? 2 : 3; }
 
     @Override public String getTag() { return hot ? "Hot" : "Cold"; }

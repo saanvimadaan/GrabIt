@@ -1,10 +1,16 @@
 package com.grabit.db;
 
+import com.grabit.exception.DatabaseException;
+import com.grabit.io.CsvService;
+import com.grabit.model.Feedback;
+import com.grabit.model.MenuItem;
 import com.grabit.model.Order;
 import com.grabit.model.OrderLine;
 import com.grabit.model.OrderStatus;
 
 import java.io.IOException;
+import java.io.StringReader;
+import java.io.StringWriter;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
@@ -19,10 +25,12 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Plain-text database that needs no installation.
+ * Plain-text database that needs no installation and no driver (start GrabIt with --storage file).
  *
  *   data/orders.db      one order per line:  token|student|STATUS|placed|started|ready|collected|lines|payMethod|payStatus|payRef|promo|discount
  *   data/menu_stock.db  first line "date=YYYY-MM-DD", then "itemId|portionsLeft"
+ *   data/menu.csv       the menu, one dish per row (same format as the admin CSV export)
+ *   data/feedback.db    token|rating|createdAt|comment
  *
  * Every save writes a temp file and then renames it, so a crash can never leave half a file.
  */
@@ -30,11 +38,95 @@ public class FileDatabase implements Database {
 
     private final Path ordersFile;
     private final Path stockFile;
+    private final Path menuFile;
+    private final Path feedbackFile;
 
     public FileDatabase(Path directory) throws IOException {
         Files.createDirectories(directory);
         this.ordersFile = directory.resolve("orders.db");
         this.stockFile = directory.resolve("menu_stock.db");
+        this.menuFile = directory.resolve("menu.csv");
+        this.feedbackFile = directory.resolve("feedback.db");
+    }
+
+    @Override
+    public String describe() {
+        return "Text files  (" + ordersFile.getParent() + ")";
+    }
+
+    // ------------------------------------------------------------------ menu
+
+    @Override
+    public synchronized List<MenuItem> loadMenu() {
+        if (!Files.exists(menuFile)) {
+            return new ArrayList<>();
+        }
+        try {
+            return new ArrayList<>(CsvService.readMenu(new StringReader(Files.readString(menuFile, StandardCharsets.UTF_8))).accepted());
+        } catch (IOException e) {
+            throw new DatabaseException("Cannot read " + menuFile, e);
+        }
+    }
+
+    @Override
+    public synchronized void saveMenuItem(MenuItem item) {
+        List<MenuItem> all = loadMenu();
+        all.removeIf(existing -> existing.getId().equals(item.getId()));
+        all.add(item);
+        all.sort(java.util.Comparator.comparing(MenuItem::getId));
+        writeMenu(all);
+    }
+
+    @Override
+    public synchronized boolean deleteMenuItem(String id) {
+        List<MenuItem> all = loadMenu();
+        boolean removed = all.removeIf(existing -> existing.getId().equals(id));
+        if (removed) {
+            writeMenu(all);
+        }
+        return removed;
+    }
+
+    private void writeMenu(List<MenuItem> items) {
+        try {
+            StringWriter text = new StringWriter();
+            CsvService.writeMenu(text, items);
+            writeAtomically(menuFile, List.of(text.toString().stripTrailing()));
+        } catch (IOException e) {
+            throw new DatabaseException("Cannot write " + menuFile, e);
+        }
+    }
+
+    // ------------------------------------------------------------------ feedback
+
+    @Override
+    public synchronized void saveFeedback(Feedback f) {
+        List<Feedback> all = loadFeedback();
+        all.removeIf(old -> old.token().equals(f.token()));
+        all.add(f);
+        List<String> out = new ArrayList<>();
+        for (Feedback x : all) {
+            out.add(x.token() + "|" + x.rating() + "|" + x.createdAt() + "|"
+                    + x.comment().replace('|', '/').replace('\n', ' '));
+        }
+        writeAtomically(feedbackFile, out);
+    }
+
+    @Override
+    public synchronized List<Feedback> loadFeedback() {
+        List<Feedback> result = new ArrayList<>();
+        if (!Files.exists(feedbackFile)) {
+            return result;
+        }
+        for (String line : readLines(feedbackFile)) {
+            String[] p = line.split("\\|", 4);
+            try {
+                result.add(new Feedback(p[0], Integer.parseInt(p[1]), p.length > 3 ? p[3] : "", Long.parseLong(p[2])));
+            } catch (RuntimeException e) {
+                System.err.println("Skipping damaged feedback record: " + e);
+            }
+        }
+        return result;
     }
 
     // ------------------------------------------------------------------ orders
@@ -45,6 +137,30 @@ public class FileDatabase implements Database {
         out.add("# GrabIt orders: token|student|status|placed|started|ready|collected|items|payMethod|payStatus|payRef|promo|discount");
         for (Order o : orders) {
             out.add(encode(o));
+        }
+        writeAtomically(ordersFile, out);
+    }
+
+    /** Replaces the line of this token (or appends a new one). The whole file is rewritten atomically. */
+    @Override
+    public synchronized void saveOrder(Order order) {
+        List<String> out = new ArrayList<>();
+        boolean replaced = false;
+        if (Files.exists(ordersFile)) {
+            for (String line : readLines(ordersFile)) {
+                if (line.startsWith(order.getToken() + "|")) {
+                    out.add(encode(order));
+                    replaced = true;
+                } else if (!line.isBlank()) {
+                    out.add(line);
+                }
+            }
+        }
+        if (out.isEmpty() || !out.get(0).startsWith("#")) {
+            out.add(0, "# GrabIt orders: token|student|status|placed|started|ready|collected|items|payMethod|payStatus|payRef|promo|discount");
+        }
+        if (!replaced) {
+            out.add(encode(order));
         }
         writeAtomically(ordersFile, out);
     }

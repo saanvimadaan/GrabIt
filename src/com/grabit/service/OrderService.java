@@ -9,6 +9,7 @@ import com.grabit.model.MenuItem;
 import com.grabit.model.Order;
 import com.grabit.model.OrderLine;
 import com.grabit.model.OrderStatus;
+import com.grabit.util.Page;
 import com.grabit.util.TokenGenerator;
 import com.grabit.util.Validator;
 
@@ -22,6 +23,8 @@ import java.util.List;
 import java.util.ListIterator;
 import java.util.Map;
 import java.util.PriorityQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.stream.Collectors;
 
 /**
  * The heart of GrabIt: placing and cancelling orders, the waiting queue and the hand-over to the cooks.
@@ -47,6 +50,7 @@ public class OrderService {
     private final PaymentService payments = new PaymentService();
     private final Map<String, Order> orders = new LinkedHashMap<>();   // token -> order, in placing order
     private final PriorityQueue<Order> waiting = new PriorityQueue<>(); // PLACED orders, oldest first
+    private final List<OrderListener> listeners = new CopyOnWriteArrayList<>();   // safe to iterate while others add
     private boolean running = true;
     private boolean autoMode = true;
 
@@ -69,6 +73,21 @@ public class OrderService {
                 TokenGenerator.ensureAbove(TokenGenerator.numberOf(o.getToken()));
             } catch (NumberFormatException ignored) {
                 // a token in an unexpected format does not matter for numbering
+            }
+        }
+    }
+
+    /** Observer registration. Pass a lambda or a method reference. */
+    public void addListener(OrderListener listener) {
+        listeners.add(listener);
+    }
+
+    private void fire(String event, Order order) {
+        for (OrderListener l : listeners) {
+            try {
+                l.onEvent(event, order);
+            } catch (RuntimeException e) {
+                System.err.println("Order listener failed: " + e);     // one bad listener must not break an order
             }
         }
     }
@@ -151,7 +170,8 @@ public class OrderService {
         }
         orders.put(order.getToken(), order);
         waiting.add(order);
-        persist();
+        persist(order);
+        fire(OrderListener.PLACED, order);
         notifyAll();                          // wake a sleeping cook
         return order;
     }
@@ -167,7 +187,8 @@ public class OrderService {
         for (OrderLine line : order.getLines()) {
             menu.find(line.getItemId()).ifPresent(item -> item.restock(line.getQty()));
         }
-        persist();
+        persist(order);
+        fire(OrderListener.CANCELLED, order);
         return order;
     }
 
@@ -238,14 +259,16 @@ public class OrderService {
         }
         Order order = waiting.poll();
         order.markStarted();
-        persist();
+        persist(order);
+        fire(OrderListener.STARTED, order);
         return order;
     }
 
     public synchronized void finish(Order order) {
         if (order.getStatus() == OrderStatus.PREPARING) {   // might already have been advanced by hand
             order.markReady();
-            persist();
+            persist(order);
+            fire(OrderListener.READY, order);
         }
     }
 
@@ -254,7 +277,7 @@ public class OrderService {
         if (order.getStatus() == OrderStatus.PREPARING) {
             order.requeue();
             waiting.add(order);
-            persist();
+            persist(order);
             notifyAll();
         }
     }
@@ -262,17 +285,26 @@ public class OrderService {
     /** Manual control from the kitchen screen: PLACED -> PREPARING -> READY -> COLLECTED. */
     public synchronized Order advance(String token) throws OrderNotFoundException, InvalidOrderException {
         Order order = get(token);
+        String event;
         switch (order.getStatus()) {
             case PLACED -> {
                 waiting.remove(order);
                 order.markStarted();
+                event = OrderListener.STARTED;
             }
-            case PREPARING -> order.markReady();
-            case READY -> order.markCollected();
+            case PREPARING -> {
+                order.markReady();
+                event = OrderListener.READY;
+            }
+            case READY -> {
+                order.markCollected();
+                event = OrderListener.COLLECTED;
+            }
             default -> throw new InvalidOrderException("Order " + order.getToken() + " is "
                     + order.getStatus().getLabel().toLowerCase());
         }
-        persist();
+        persist(order);
+        fire(event, order);
         return order;
     }
 
@@ -282,7 +314,8 @@ public class OrderService {
             throw new InvalidOrderException("Order " + order.getToken() + " is not ready yet");
         }
         order.markCollected();
-        persist();
+        persist(order);
+        fire(OrderListener.COLLECTED, order);
         return order;
     }
 
@@ -304,28 +337,78 @@ public class OrderService {
         return new ArrayList<>(orders.values());
     }
 
-    /** Everything the kitchen screen and the "now serving" board need, in one snapshot. */
+    /**
+     * A student's past orders, newest first, one page at a time.
+     * filter -> sorted -> (Page.of does skip + limit): the classic stream pipeline.
+     */
+    public synchronized Page<Order> history(String studentName, int page, int size) {
+        String wanted = Validator.requireName(studentName);
+        List<Order> mine = orders.values().stream()
+                .filter(o -> o.getStudentName().equalsIgnoreCase(wanted))
+                .sorted(Comparator.comparingLong(Order::getPlacedAt).reversed())
+                .toList();
+        return Page.of(mine, page, size);
+    }
+
+    /** What the public counter display may show: tokens and first names only, no payment details. */
+    public synchronized Map<String, Object> publicBoard() {
+        Map<OrderStatus, List<Order>> byStatus = orders.values().stream()
+                .collect(Collectors.groupingBy(Order::getStatus));
+        List<Map<String, Object>> ready = byStatus.getOrDefault(OrderStatus.READY, List.of()).stream()
+                .sorted(Comparator.comparingLong(Order::getReadyAt))
+                .map(o -> tokenAndName(o, 0))
+                .toList();
+        List<Map<String, Object>> cooking = byStatus.getOrDefault(OrderStatus.PREPARING, List.of()).stream()
+                .sorted()
+                .map(o -> tokenAndName(o, Math.ceil(remainingMinutes(o))))
+                .toList();
+        List<Map<String, Object>> next = waiting.stream()
+                .sorted()
+                .limit(8)
+                .map(o -> tokenAndName(o, 0))
+                .toList();
+        List<String> collected = byStatus.getOrDefault(OrderStatus.COLLECTED, List.of()).stream()
+                .sorted(Comparator.comparingLong(Order::getCollectedAt).reversed())
+                .limit(6)
+                .map(Order::getToken)
+                .toList();
+        Map<String, Object> b = new LinkedHashMap<>();
+        b.put("ready", ready);
+        b.put("preparing", cooking);
+        b.put("next", next);
+        b.put("inLine", waiting.size());
+        b.put("recentlyCollected", collected);
+        b.put("cooks", cooks);
+        b.put("secondsPerMinute", secondsPerMinute);
+        b.put("newOrderEtaMinutes", estimateNewOrderMinutes());
+        return b;
+    }
+
+    private Map<String, Object> tokenAndName(Order o, double remaining) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("token", o.getToken());
+        m.put("name", o.getStudentName().split(" ")[0]);
+        m.put("remainingMinutes", remaining);
+        return m;
+    }
+
+    private int estimateNewOrderMinutes() {
+        int waitingPrep = waiting.stream().mapToInt(Order::getPrepMinutes).sum();
+        return (int) Math.ceil((waitingPrep + busyMinutes()) / cooks) + AVERAGE_PREP_MINUTES;
+    }
+
+    /** Everything the kitchen screen needs, in one snapshot. */
     public synchronized Map<String, Object> board() {
         List<Order> queue = new ArrayList<>(waiting);
         Collections.sort(queue);
-        List<Order> preparing = new ArrayList<>();
-        List<Order> ready = new ArrayList<>();
-        List<Order> done = new ArrayList<>();
-        int sumWaitingPrep = 0;
-        for (Order o : orders.values()) {
-            switch (o.getStatus()) {
-                case PREPARING -> preparing.add(o);
-                case READY -> ready.add(o);
-                case COLLECTED -> done.add(o);
-                default -> { /* PLACED is in the queue list, CANCELLED is not shown */ }
-            }
-        }
-        for (Order o : queue) {
-            sumWaitingPrep += o.getPrepMinutes();
-        }
-        Collections.sort(preparing);
-        Collections.sort(ready);
-        done.sort(Comparator.comparingLong(Order::getCollectedAt).reversed());
+        // one pass over all orders, grouped by status
+        Map<OrderStatus, List<Order>> byStatus = orders.values().stream()
+                .collect(Collectors.groupingBy(Order::getStatus));
+        List<Order> preparing = byStatus.getOrDefault(OrderStatus.PREPARING, List.of()).stream().sorted().toList();
+        List<Order> ready = byStatus.getOrDefault(OrderStatus.READY, List.of()).stream().sorted().toList();
+        List<Order> done = byStatus.getOrDefault(OrderStatus.COLLECTED, List.of()).stream()
+                .sorted(Comparator.comparingLong(Order::getCollectedAt).reversed())
+                .toList();
 
         List<Map<String, Object>> queueMaps = new ArrayList<>();
         int pos = 1;
@@ -350,8 +433,7 @@ public class OrderService {
         b.put("cooks", cooks);
         b.put("secondsPerMinute", secondsPerMinute);
         b.put("holdSeconds", holdMillis / 1000);
-        b.put("newOrderEtaMinutes",
-                (int) Math.ceil((sumWaitingPrep + busyMinutes()) / cooks) + AVERAGE_PREP_MINUTES);
+        b.put("newOrderEtaMinutes", estimateNewOrderMinutes());
         return b;
     }
 
@@ -371,17 +453,15 @@ public class OrderService {
     }
 
     private double busyMinutes() {
-        double total = 0;
-        for (Order o : orders.values()) {
-            if (o.getStatus() == OrderStatus.PREPARING) {
-                total += remainingMinutes(o);
-            }
-        }
-        return total;
+        return orders.values().stream()
+                .filter(o -> o.getStatus() == OrderStatus.PREPARING)
+                .mapToDouble(this::remainingMinutes)
+                .sum();
     }
 
-    private void persist() {
+    /** Saves just the order that changed (one small transaction) and today's remaining stock. */
+    private void persist(Order changed) {
         menu.persistStock();
-        db.saveOrders(orders.values());
+        db.saveOrder(changed);
     }
 }

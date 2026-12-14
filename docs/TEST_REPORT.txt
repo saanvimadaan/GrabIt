@@ -1,0 +1,62 @@
+GrabIt self-test report
+Run: ./run.sh test   (12 Dec 2026, openjdk version "21.0.13.1" 2026-11-17)
+
+  PASS  polymorphism: each subclass has its own prep time and description
+  PASS  stock: reserve fails when not enough portions
+  PASS  menu search is case-insensitive and filters by category
+  PASS  validation: names are cleaned, bad names and quantities are rejected
+  PASS  json: values survive a write/read round trip
+  PASS  order flow: place, queue position, cancel restores stock
+  PASS  order rules: empty tray, unknown item, out of stock, cancel after start
+  PASS  all-or-nothing: a failing line rolls back the lines before it
+  PASS  cancel window: a cook does not take an order before the hold has passed
+  PASS  concurrency: 180 simultaneous buyers can never oversell 150 portions
+  PASS  tokens: unique and correctly formatted under many threads
+  PASS  database: orders survive a restart
+  PASS  promo codes: discount is applied, minimum is enforced, bad code rolls the stock back
+  PASS  payments: UPI, card and wallet are checked, a refused payment gives the portions back
+  PASS  database: payment receipt and promo survive a restart, old records still load
+
+JDBC: schema, CRUD, transactions, security
+  PASS  jdbc: menu CRUD round trip keeps the subclass, the days and the variant
+  PASS  jdbc: orders, payment receipt and status changes survive a restart
+  PASS  jdbc: a failing statement rolls the whole transaction back
+  PASS  jdbc: PreparedStatement stops SQL injection, string concatenation does not
+  PASS  jdbc: stock, feedback and the foreign key between feedback and orders
+  PASS  jdbc: schema.sql in the project folder matches the tables created by the code
+  PASS  jdbc: the whole order flow works on the SQL database, 40 buyers cannot oversell 25 portions
+  PASS  jdbc: SQL reports run and a backup is a real, readable copy
+
+Streams, generics and collections
+  PASS  generics: Page cuts a list with skip/limit and corrects bad page numbers
+  PASS  generics: Lists.topN, maxOf, sumBy and groupBy work for any element type
+  PASS  streams: menu filter combines day, category and search with Predicate.and
+  PASS  streams: order history is filtered, newest first and paged
+  PASS  streams: analytics totals, best sellers and ratings are computed correctly
+  PASS  collections: Order is Comparable (first come first served) and the waiting queue honours it
+
+Threads and inter-thread communication
+  PASS  wait/notify: a BoundedBuffer(1) hands 200 items over in order and makes the producer wait
+  PASS  threads: a cook thread is interrupted, requeues its order and ends (join)
+  PASS  announcements: order events travel through the buffer to the consumer thread and the log file
+
+File handling: byte streams, character streams, StreamTokenizer, CSV
+  PASS  csv: quotes, commas and formula characters are escaped and read back unchanged
+  PASS  csv: menu import keeps good rows, reports bad rows with their line numbers
+  PASS  csv: a dish id that appears twice in one file is rejected (HashSet.add returns false)
+  PASS  csv: exporting then importing the whole menu gives the same dishes (files, FileWriter/FileReader)
+  PASS  StreamTokenizer: quick-order text becomes cart lines, in several styles
+  PASS  byte streams: BackupService.copy is byte-for-byte identical, even for binary data
+  PASS  character streams: receipts are written to and read from a text file
+  PASS  text-file database: menu CSV and feedback survive a restart; saveOrder replaces one line
+
+Menu admin, ratings, staff sign-in
+  PASS  menu admin: add, duplicate id, update keeps stock, remove, bulk import
+  PASS  ratings: only collected orders, once each, 1 to 5 stars
+  PASS  staff sign-in: right PIN gives a session, wrong PINs lock sign-in, logout ends the session
+  PASS  menu item validation: ids, categories, prices and days are checked
+
+Web API (real HTTP calls against a running server)
+  PASS  web: public pages work, staff pages need a PIN, errors have the right status codes
+
+45 passed, 0 failed

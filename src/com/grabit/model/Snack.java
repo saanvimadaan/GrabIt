@@ -15,6 +15,8 @@ public class Snack extends MenuItem {
 
     @Override public String getCategory() { return "Snacks"; }
 
+    @Override public int getVariant() { return spiceLevel; }
+
     @Override public int getPrepMinutes() { return 3 + (spiceLevel > 1 ? 2 : 1); }
 
     @Override public String getTag() { return spiceLevel == 0 ? "Mild" : "Spicy " + "🌶".repeat(spiceLevel); }

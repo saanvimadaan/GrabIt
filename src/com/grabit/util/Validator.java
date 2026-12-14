@@ -65,4 +65,67 @@ public final class Validator {
         }
         return sb.toString();
     }
+
+    // ------------------------------------------------------------------ numbers for admin forms and CSV import
+
+    /**
+     * Whole number from a JSON number or a text cell such as " 40 ". Wrapper-class workout:
+     * Number -> Integer (boxing), String -> Integer.valueOf, "40.0" is accepted but "4.5" is not.
+     */
+    public static int requireInt(String field, Object raw, int min, int max) {
+        Integer value;
+        if (raw instanceof Number n) {
+            if (n.doubleValue() != Math.rint(n.doubleValue())) {
+                throw new ValidationException(field + " must be a whole number");
+            }
+            value = Integer.valueOf(n.intValue());
+        } else if (raw instanceof String s && !s.isBlank()) {
+            try {
+                value = Integer.valueOf((int) Math.rint(Double.parseDouble(s.trim())));
+                if (Double.parseDouble(s.trim()) != value.doubleValue()) {
+                    throw new ValidationException(field + " must be a whole number");
+                }
+            } catch (NumberFormatException e) {
+                throw new ValidationException(field + " must be a number");
+            }
+        } else {
+            throw new ValidationException(field + " is required");
+        }
+        if (value < min || value > max) {
+            throw new ValidationException(field + " must be between " + min + " and " + max);
+        }
+        return value;
+    }
+
+    /** Money amount with at most two decimals, for example 12.5 or "45". */
+    public static double requireMoney(String field, Object raw, double min, double max) {
+        Double value;
+        if (raw instanceof Number n) {
+            value = Double.valueOf(n.doubleValue());
+        } else if (raw instanceof String s && !s.isBlank()) {
+            try {
+                value = Double.valueOf(s.trim());
+            } catch (NumberFormatException e) {
+                throw new ValidationException(field + " must be a number");
+            }
+        } else {
+            throw new ValidationException(field + " is required");
+        }
+        if (value.isNaN() || value < min || value > max) {
+            throw new ValidationException(field + " must be between " + Math.round(min) + " and " + Math.round(max));
+        }
+        return Math.round(value * 100) / 100.0;
+    }
+
+    /** Trimmed text with a length limit. Control characters and the CSV/DB separators are rejected. */
+    public static String requireText(String field, Object raw, int minLen, int maxLen) {
+        String text = raw instanceof String s ? s.trim().replaceAll("\\s+", " ") : "";
+        if (text.length() < minLen || text.length() > maxLen) {
+            throw new ValidationException(field + " must be " + minLen + "-" + maxLen + " characters");
+        }
+        if (text.chars().anyMatch(Character::isISOControl) || text.indexOf('|') >= 0) {
+            throw new ValidationException(field + " contains characters that are not allowed");
+        }
+        return text;
+    }
 }

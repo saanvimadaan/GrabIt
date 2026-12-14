@@ -22,6 +22,10 @@ public class MainCourse extends MenuItem {
 
     public boolean isVegetarian() { return vegetarian; }
 
+    @Override public boolean isVeg() { return vegetarian; }
+
+    @Override public int getVariant() { return vegetarian ? 1 : 0; }
+
     @Override public String getCategory() { return "Meals"; }
 
     @Override public int getPrepMinutes() { return vegetarian ? 8 : 10; }

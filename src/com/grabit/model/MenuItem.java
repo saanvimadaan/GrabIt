@@ -6,6 +6,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Abstract parent of everything the canteen sells.
@@ -16,8 +17,8 @@ import java.util.Set;
  */
 public abstract class MenuItem implements Preparable, Reportable, Comparable<MenuItem> {
 
-    /** static: one counter shared by every MenuItem object. */
-    private static int itemsCreated = 0;
+    /** static: one counter shared by every MenuItem object. AtomicInteger so two threads can never lose an increment. */
+    private static final AtomicInteger itemsCreated = new AtomicInteger();
 
     private final String id;
     private final String name;
@@ -38,16 +39,25 @@ public abstract class MenuItem implements Preparable, Reportable, Comparable<Men
         this.emoji = emoji;
         this.description = description;
         this.days = EnumSet.copyOf(days);
-        itemsCreated++;
+        itemsCreated.incrementAndGet();
     }
 
-    public static int getItemsCreated() { return itemsCreated; }
+    public static int getItemsCreated() { return itemsCreated.get(); }
 
     /** Abstract: every subclass must say which menu section it belongs to. */
     public abstract String getCategory();
 
     /** Small label shown on the card (Veg, Hot, ...). Subclasses override it. */
     public String getTag() { return ""; }
+
+    /**
+     * The one extra attribute each subclass owns (veg flag, spice level, hot flag), as a number,
+     * so any MenuItem can be stored in a single database column and rebuilt by MenuItemFactory.
+     */
+    public int getVariant() { return 0; }
+
+    /** Used by the "veg only" filter. Everything except a non-veg main course counts as vegetarian. */
+    public boolean isVeg() { return true; }
 
     /** Polymorphic description used by the console programs. */
     public String describe() {
@@ -76,6 +86,9 @@ public abstract class MenuItem implements Preparable, Reportable, Comparable<Men
 
     public boolean isAvailableOn(DayOfWeek day) { return days.contains(day); }
 
+    /** A copy, so callers can never change the item's menu days behind its back (encapsulation). */
+    public Set<DayOfWeek> getDays() { return EnumSet.copyOf(days); }
+
     public String getId() { return id; }
     public String getName() { return name; }
     public double getPrice() { return price; }
@@ -90,6 +103,7 @@ public abstract class MenuItem implements Preparable, Reportable, Comparable<Men
         m.put("name", name);
         m.put("category", getCategory());
         m.put("tag", getTag());
+        m.put("veg", isVeg());
         m.put("price", price);
         m.put("stock", getStock());
         m.put("emoji", emoji);
