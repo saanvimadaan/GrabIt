@@ -102,7 +102,7 @@ public class PaymentService {
         }
         return sum % 10 == 0;
     }
-
+    //this is the comment i added.
     private static String text(Map<?, ?> map, String key) {
         Object v = map == null ? null : map.get(key);
         return v instanceof String s ? s.trim() : "";
