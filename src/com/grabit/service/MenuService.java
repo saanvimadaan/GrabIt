@@ -135,6 +135,7 @@ public class MenuService {
         items.remove(id);
     }
 
+    //new comment
     /** Bulk upsert used by the CSV import. @return {created, updated} */
     public synchronized int[] importItems(Collection<MenuItem> incoming) {
         int created = 0;
